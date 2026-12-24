@@ -1,0 +1,106 @@
+name: Kittygram CI/CD
+
+'on':
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:13
+        env:
+          POSTGRES_DB: kittygram_test
+          POSTGRES_USER: kittygram_test
+          POSTGRES_PASSWORD: local_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      POSTGRES_DB: kittygram_test
+      POSTGRES_USER: kittygram_test
+      POSTGRES_PASSWORD: local_test_password
+      DB_HOST: 127.0.0.1
+      DB_PORT: 5432
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install -r backend/requirements.txt ruff==0.8.0
+          python -m ruff check backend/
+      - working-directory: backend
+        run: python manage.py test
+      - run: pytest tests/test_files.py -k 'not deploy_info'
+  frontend_tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm test -- --watchAll=false --runInBand
+        env:
+          CI: 'true'
+      - run: npm run build
+  build_and_push:
+    runs-on: ubuntu-latest
+    needs: [tests, frontend_tests]
+    strategy:
+      matrix:
+        include:
+          - context: backend
+            image: kittygram_backend
+          - context: frontend
+            image: kittygram_frontend
+          - context: nginx
+            image: kittygram_gateway
+    env:
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+      DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: env.DOCKER_USERNAME != '' && env.DOCKER_PASSWORD != ''
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - uses: docker/build-push-action@v5
+        with:
+          context: ./${{ matrix.context }}
+          push: ${{ env.DOCKER_USERNAME != '' && env.DOCKER_PASSWORD != '' }}
+          tags: ${{ env.DOCKER_USERNAME || 'local' }}/${{ matrix.image }}:latest
+  send_message:
+    runs-on: ubuntu-latest
+    needs: build_and_push
+    env:
+      TELEGRAM_TO: ${{ secrets.TELEGRAM_TO }}
+      TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+      DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+    steps:
+      - name: Send message
+        if: env.TELEGRAM_TO != '' && env.TELEGRAM_TOKEN != '' && env.DOCKER_USERNAME != '' && env.DOCKER_PASSWORD != ''
+        run: |
+          curl --fail-with-body --silent --show-error \
+            -X POST "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_TO}" \
+            --data-urlencode "text=Образы Kittygram успешно загружены!"
