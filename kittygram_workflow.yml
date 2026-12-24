@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:13
+        image: postgres:16
         env:
           POSTGRES_DB: kittygram_test
           POSTGRES_USER: kittygram_test
@@ -60,9 +60,28 @@ jobs:
         env:
           CI: 'true'
       - run: npm run build
-  build_and_push:
+  integration:
     runs-on: ubuntu-latest
     needs: [tests, frontend_tests]
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cp .env.example .env
+          docker compose up --build -d
+          curl --retry 30 --retry-connrefused --retry-all-errors --retry-delay 2 --fail http://localhost:9000/admin/login/ -o /tmp/admin.html
+          curl --fail http://localhost:9000/ -o /tmp/kittygram.html
+          grep -q Kittygram /tmp/kittygram.html
+          curl --fail http://localhost:9000/static/admin/css/base.css -o /tmp/admin.css
+          status=$(curl --silent --output /tmp/api.json --write-out '%{http_code}' -X POST http://localhost:9000/api/users/ -d 'username=ci_test&password=')
+          test "$status" = 400
+          grep -q password /tmp/api.json
+      - if: failure()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down -v
+  build_and_push:
+    runs-on: ubuntu-latest
+    needs: [integration]
     strategy:
       matrix:
         include:
